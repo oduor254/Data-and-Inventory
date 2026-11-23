@@ -735,7 +735,7 @@ REGIONS = {"Nairobi": ["Hazina", "Hilton", "Ktda", "Starmall", "Rongai", "Kiteng
 URGENT, PLAN, OK_COVER = 14, 30, "Covered"  # days of cover that trigger a workplan line
 # Heatmap bands: out, under a week, 1-4 weeks, over 4 weeks (bucket, colour, label)
 # Heatmap bands, quiet tints so the red "out" cells are what the eye finds first.
-BANDS = [("Out", "#d64545"), ("Under 7 days", "#f3c7a6"), ("7 to 30 days", "#cfe6d3"), ("Over 30 days", "#d3e0ef")]
+BANDS = [("Out", "#e05252"), ("Under 7 days", "#f2a765"), ("7 to 30 days", "#8fd0a0"), ("Over 30 days", "#95bde6")]
 
 
 def _hbar(fig: go.Figure, title: str, n: int, suffix: str = "", legend: bool = False) -> None:
@@ -962,11 +962,12 @@ def _heatmap(lv: pd.DataFrame, items: pd.Index, by: str) -> None:
         colorbar=dict(tickvals=[0, 1, 2, 3], ticktext=[label for label, _ in BANDS], thickness=14, len=0.6,
                       outlinewidth=0, title=dict(text="Days of cover", side="top"))))
     theme.apply_layout(fig, show_legend=False)
-    fig.update_layout(height=max(460, 28 * len(band) + 150), margin=dict(l=8, r=8, t=8, b=8),
+    # a real title: with none set, Plotly printed "undefined" in the corner
+    fig.update_layout(title="Days of cover by shop and product · shops with the most gaps at the top",
+                      height=max(460, 28 * len(band) + 150), margin=dict(l=8, r=8, b=8),
                       xaxis=dict(side="bottom", tickangle=-35, showgrid=False),
                       yaxis=dict(showgrid=False, autorange="reversed"))
     with st.container(border=True):
-        st.markdown("**Days of cover by shop and product** · shops with the most gaps at the top")
         theme.show(fig, width="stretch")
     st.caption("Each cell is that shop's stock of the product (shelf and on the way) divided by its last 30 days' "
                "daily sales. A blank cell means the shop neither stocks nor sold it.")

@@ -5945,3 +5945,30 @@ JOIN denri_bag_complexity tl ON tl.id = r.tailor_level_id
 JOIN denri_bag_complexity bc ON bc.id = r.complexity_id
 WHERE r.active ORDER BY tl.sequence, bc.sequence
 """
+
+
+# Net bag movement into (+) and out of (-) each shop's own stock, per product
+# and Sunday-to-Saturday week, over the last 12 weeks. Today's shop stock less
+# the movement after a week gives what the shop held at that week's end.
+SHOP_STOCK_WEEKLY = STOCK_POSITION[:STOCK_POSITION.index("placed AS")] + r"""
+legs AS (
+    SELECT s.shop, m.product_id, m.date, m.product_qty AS qty
+    FROM stock_move m JOIN stock_location l ON l.id = m.location_dest_id
+    JOIN shops s ON l.complete_name ILIKE s.code || '/Stock%'
+    WHERE m.state = 'done' AND m.date >= CURRENT_DATE - INTERVAL '84 days'
+    UNION ALL
+    SELECT s.shop, m.product_id, m.date, -m.product_qty
+    FROM stock_move m JOIN stock_location l ON l.id = m.location_id
+    JOIN shops s ON l.complete_name ILIKE s.code || '/Stock%'
+    WHERE m.state = 'done' AND m.date >= CURRENT_DATE - INTERVAL '84 days'
+)
+SELECT g.shop AS "Location", g.product_id AS "Product ID",
+       ((g.date + INTERVAL '3 hours')::DATE - EXTRACT(DOW FROM g.date + INTERVAL '3 hours')::INT) AS "Week",
+       SUM(g.qty) AS "Net"
+FROM legs g
+JOIN product_product pp ON pp.id = g.product_id
+JOIN product_template pt ON pt.id = pp.product_tmpl_id
+JOIN product_category pc ON pc.id = pt.categ_id
+WHERE pc.complete_name ILIKE 'Bags /%' AND pc.complete_name NOT ILIKE '%Clothing%'
+GROUP BY 1, 2, 3
+"""

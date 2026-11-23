@@ -53,3 +53,12 @@ assert ts["cbd_stock"] == 30 and ts["cbd_has"] == 30 and ts["cbd_send"] == ktda[
 assert t.loc["Ktda", "From Warehouse"] == 30 and t.loc["Shop", "From Warehouse"] == 20   # CBD first, the rest to the shop
 assert ts["from_warehouse"] == 50
 print("ok order_plan")
+
+# transfers: dormant and excess stock fill shortages of the same SKU, never more than is spare or needed
+lv = pd.DataFrame({"Product ID": [1, 1, 1, 2], "SKU": ["A", "A", "A", "B"], "Location": ["X", "Y", "Z", "X"],
+                   "Sold 90d": [0, 50, 40, 9], "In Shop": [6, 0, 30, 3], "Excess Qty": [0, 0, 10, 0],
+                   "Restock Qty": [0, 12, 0, 4], "Status": [sp.IDLE, sp.OUT, sp.ABOVE, sp.BELOW]})
+t = sp.transfers(lv)
+assert t["Qty"].sum() == 12 and set(t["To"]) == {"Y"} and t.groupby("From")["Qty"].sum().to_dict() == {"Z": 10, "X": 2}
+assert (t["SKU"] == "A").all()   # B has no donor
+print("ok transfers")

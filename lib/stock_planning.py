@@ -274,3 +274,27 @@ def top_sellers(demand: pd.DataFrame, period: str, by: str) -> pd.DataFrame:
     ranked["Cumulative %"] = ranked["Share %"].cumsum().round(1)
     ranked.insert(0, "Rank", range(1, len(ranked) + 1))
     return ranked.reset_index(drop=True)
+
+
+def transfers(levels: pd.DataFrame) -> pd.DataFrame:
+    """Shop-to-shop moves that fill a shortage from another shop's spare stock of
+    the same SKU: dormant stock (no sale in 90 days) and stock above max go to
+    shops that are out or below min, biggest need first. levels is min_max()."""
+    give = np.where(levels["Sold 90d"] == 0, levels["In Shop"],
+                    np.minimum(levels["Excess Qty"], levels["In Shop"])).clip(min=0)
+    need = levels["Restock Qty"].where(levels["Status"].isin([OUT, BELOW]), 0)
+    d = levels.assign(Give=np.floor(give), Need=np.ceil(need))
+    rows = []
+    for pid, f in d[(d["Give"] > 0) | (d["Need"] > 0)].groupby("Product ID"):
+        donors = f[f["Give"] > 0].sort_values("Give", ascending=False)[["Location", "Give", "Sold 90d"]].values.tolist()
+        for _, r in f[f["Need"] > 0].sort_values("Need", ascending=False).iterrows():
+            need_left = r["Need"]
+            for donor in donors:
+                qty = min(need_left, donor[1])
+                if qty <= 0 or donor[0] == r["Location"]:
+                    continue
+                donor[1] -= qty
+                need_left -= qty
+                rows.append({"Product ID": pid, "SKU": r["SKU"], "From": donor[0], "To": r["Location"], "Qty": qty,
+                             "Why": "Dormant at source" if donor[2] == 0 else "Overstocked at source"})
+    return pd.DataFrame(rows, columns=["Product ID", "SKU", "From", "To", "Qty", "Why"])

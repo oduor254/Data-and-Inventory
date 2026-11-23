@@ -44,10 +44,13 @@ def _section(options: list[str], key: str) -> str:
     return choice if choice in options else options[0]
 
 
-def _kpis(items: list[tuple[str, str, str | None]]) -> None:
-    for col, (label, value, note) in zip(st.columns(len(items)), items):
+def _kpis(items: list[tuple]) -> None:
+    """(label, value, note[, description]) per tile; the description is a plain-words line under it."""
+    for col, (label, value, note, *about) in zip(st.columns(len(items)), items):
         with col.container(border=True):
             st.metric(label, value, note, delta_color="off")
+            if about:
+                st.caption(about[0])
 
 
 # ----------------------------------------------------------- Shop Stocks ---
@@ -751,10 +754,15 @@ def render_analysis() -> None:
     shop["Availability %"] = (shop["In Stock"] / shop["Selling Lines"] * 100).round(0)
     shop["Days of Cover"] = (shop["In Shop"] / shop["Daily Sales"]).round(0)
     avail = shop["In Stock"].sum() / shop["Selling Lines"].sum()
-    _kpis([("Network Availability", f"{avail:.0%}", "selling lines in stock or on the way"),
-           ("Lines Out of Stock", f"{shop['Out of Stock'].sum():,.0f}", "selling, none on hand or coming"),
-           ("Lines Below Min", f"{shop['Below Min'].sum():,.0f}", "under 7 days of cover"),
-           ("Dormant Units", f"{shop['Dormant Units'].sum():,.0f}", "no sale in 90 days at that shop")])
+    _kpis([("Network Availability", f"{avail:.0%}", "selling lines in stock or on the way",
+            f"Of every bag colour a shop sells regularly, {avail:.0%} are on its shelf or on their way. "
+            "The rest are missed sales waiting to happen."),
+           ("Lines Out of Stock", f"{shop['Out of Stock'].sum():,.0f}", "selling, none on hand or coming",
+            "Bag colours that sell at a shop but have none there and none dispatched. Restock these first."),
+           ("Lines Below Min", f"{shop['Below Min'].sum():,.0f}", "under 7 days of cover",
+            "Bag colours a shop still has, but not enough to last until the next dispatch reaches it."),
+           ("Dormant Units", f"{shop['Dormant Units'].sum():,.0f}", "no sale in 90 days at that shop",
+            "Bags sitting in a shop in a colour that has not sold there in 90 days. Move them where they sell.")])
     a, b = st.columns(2)
     ranked = shop.sort_values("Availability %")
     with a.container(border=True):
@@ -790,10 +798,15 @@ def render_analysis() -> None:
                                  ["Urgent", "Add to workplan"], OK_COVER)
     best["Suggested Make"] = (best["Daily Rate"] * PLAN - ready - best["Production"]).clip(lower=0).round(0)
     risk = {"Urgent": theme.STATUS["critical"], "Add to workplan": theme.STATUS["warning"], OK_COVER: theme.STATUS["good"]}
-    _kpis([("Urgent", f"{(best['Workplan'] == 'Urgent').sum()}", f"under {URGENT} days of cover"),
-           ("Add to Workplan", f"{(best['Workplan'] == 'Add to workplan').sum()}", f"{URGENT} to {PLAN} days"),
-           ("Covered", f"{(best['Workplan'] == OK_COVER).sum()}", f"{PLAN}+ days"),
-           ("Suggested to Make", f"{best['Suggested Make'].sum():,.0f}", f"for {PLAN} days of cover")])
+    _kpis([("Urgent", f"{(best['Workplan'] == 'Urgent').sum()}", f"under {URGENT} days of cover",
+            f"Top sellers whose stock runs out in under {URGENT} days at today's pace. "
+            "Put them at the top of the workshop's workplan."),
+           ("Add to Workplan", f"{(best['Workplan'] == 'Add to workplan').sum()}", f"{URGENT} to {PLAN} days",
+            f"Top sellers with {URGENT} to {PLAN} days of stock left. Schedule them now so they do not become urgent."),
+           ("Covered", f"{(best['Workplan'] == OK_COVER).sum()}", f"{PLAN}+ days",
+            f"Top sellers with more than {PLAN} days of stock across shops and warehouses. No production needed yet."),
+           ("Suggested to Make", f"{best['Suggested Make'].sum():,.0f}", f"for {PLAN} days of cover",
+            f"Bags the workshop should make so every top seller has {PLAN} days of stock, after counting bags already cut.")])
     a, b = st.columns(2)
     order = best.sort_values("Sold 30d")
     with a.container(border=True):

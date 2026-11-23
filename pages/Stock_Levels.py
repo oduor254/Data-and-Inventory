@@ -952,19 +952,23 @@ def _heatmap(lv: pd.DataFrame, items: pd.Index, by: str) -> None:
     band = days.apply(lambda c: pd.cut(c, [-np.inf, 0.5, 7, 30, np.inf], labels=False)).where(days.notna())
     worst_first = (band == 0).sum(axis=1).sort_values(ascending=False).index
     days, band = days.loc[worst_first], band.loc[worst_first]
+    grid = lambda col: cell[col].unstack(by).reindex(index=worst_first, columns=items).fillna(0).values
+    stock_sold = np.dstack([grid("Stock"), grid("Sold")])
     # stepped colour scale: each band one flat colour, labelled in the colour bar
     steps = [[edge, colour] for i, (_, colour) in enumerate(BANDS) for edge in (i / 4, (i + 1) / 4)]
     fig = go.Figure(go.Heatmap(
         z=band.values, x=band.columns, y=band.index, zmin=-0.5, zmax=3.5, colorscale=steps, xgap=3, ygap=3,
         text=days.map(lambda d: "" if pd.isna(d) else "99+" if d > 99 else f"{d:.0f}").values,
         texttemplate="%{text}", textfont=dict(size=11, color="#1f2328"),
-        hovertemplate="<b>%{y}</b> · %{x}<br>%{text} days of cover<extra></extra>",
+        customdata=stock_sold,
+        hovertemplate="<b>%{y}</b> · %{x}<br>Stock: %{customdata[0]:,.0f}<br>Sold last 30 days: %{customdata[1]:,.0f}"
+                      "<br>%{text} days of cover<extra></extra>",
         colorbar=dict(tickvals=[0, 1, 2, 3], ticktext=[label for label, _ in BANDS], thickness=14, len=0.6,
                       outlinewidth=0, title=dict(text="Days of cover", side="top"))))
     theme.apply_layout(fig, show_legend=False)
     # a real title: with none set, Plotly printed "undefined" in the corner
     fig.update_layout(title="Days of cover by shop and product · shops with the most gaps at the top",
-                      height=max(460, 28 * len(band) + 150), margin=dict(l=8, r=8, b=8),
+                      height=max(460, 28 * len(band) + 150), margin=dict(l=8, r=8, b=8), hovermode="closest",
                       xaxis=dict(side="bottom", tickangle=-35, showgrid=False),
                       yaxis=dict(showgrid=False, autorange="reversed"))
     with st.container(border=True):

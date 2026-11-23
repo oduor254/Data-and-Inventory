@@ -734,8 +734,8 @@ REGIONS = {"Nairobi": ["Hazina", "Hilton", "Ktda", "Starmall", "Rongai", "Kiteng
            "Online": ["Website"], "Uganda & Tanzania": ["Uganda", "Sinza"]}
 URGENT, PLAN, OK_COVER = 14, 30, "Covered"  # days of cover that trigger a workplan line
 # Heatmap bands: out, under a week, 1-4 weeks, over 4 weeks (bucket, colour, label)
-BANDS = [(0, theme.STATUS["critical"], "Out"), (1, theme.STATUS["warning"], "Under 7 days"),
-         (2, theme.STATUS["good"], "7 to 30 days"), (3, theme.CATEGORICAL[0], "Over 30 days")]
+# Heatmap bands, quiet tints so the red "out" cells are what the eye finds first.
+BANDS = [("Out", "#d64545"), ("Under 7 days", "#f3c7a6"), ("7 to 30 days", "#cfe6d3"), ("Over 30 days", "#d3e0ef")]
 
 
 def _hbar(fig: go.Figure, title: str, n: int, suffix: str = "", legend: bool = False) -> None:
@@ -949,21 +949,27 @@ def _heatmap(lv: pd.DataFrame, items: pd.Index, by: str) -> None:
     cell = lv[lv[by].isin(items)].groupby(["Location", by]).agg(Stock=("On Hand", "sum"), Sold=("Sold 30d", "sum"))
     cell["Cover"] = (cell["Stock"] / (cell["Sold"] / 30)).replace(np.inf, 999)  # stocked, no sales: plenty
     days = cell["Cover"].unstack(by).reindex(columns=items)
-    band = days.apply(lambda c: pd.cut(c, [-np.inf, 0, 7, 30, np.inf], labels=False, right=False))
-    band = band.where(days.notna())
-    scale = [[i / 3, col] for i, col, _ in BANDS]
-    fig = go.Figure(go.Heatmap(z=band.values, x=band.columns, y=band.index, zmin=0, zmax=3, colorscale=scale,
-                               showscale=False, xgap=2, ygap=2,
-                               text=days.map(lambda d: "" if pd.isna(d) else "99+" if d > 99 else f"{d:.0f}").values,
-                               texttemplate="%{text}", hovertemplate="%{y} · %{x}: %{text} days<extra></extra>"))
+    band = days.apply(lambda c: pd.cut(c, [-np.inf, 0.5, 7, 30, np.inf], labels=False)).where(days.notna())
+    worst_first = (band == 0).sum(axis=1).sort_values(ascending=False).index
+    days, band = days.loc[worst_first], band.loc[worst_first]
+    # stepped colour scale: each band one flat colour, labelled in the colour bar
+    steps = [[edge, colour] for i, (_, colour) in enumerate(BANDS) for edge in (i / 4, (i + 1) / 4)]
+    fig = go.Figure(go.Heatmap(
+        z=band.values, x=band.columns, y=band.index, zmin=-0.5, zmax=3.5, colorscale=steps, xgap=3, ygap=3,
+        text=days.map(lambda d: "" if pd.isna(d) else "99+" if d > 99 else f"{d:.0f}").values,
+        texttemplate="%{text}", textfont=dict(size=11, color="#1f2328"),
+        hovertemplate="<b>%{y}</b> · %{x}<br>%{text} days of cover<extra></extra>",
+        colorbar=dict(tickvals=[0, 1, 2, 3], ticktext=[label for label, _ in BANDS], thickness=14, len=0.6,
+                      outlinewidth=0, title=dict(text="Days of cover", side="top"))))
     theme.apply_layout(fig, show_legend=False)
-    fig.update_layout(title="Days of cover by shop: " + " · ".join(f"{label}" for _, _, label in BANDS),
-                      height=max(420, 26 * len(band) + 160), xaxis=dict(side="top", tickangle=-40))
+    fig.update_layout(height=max(460, 28 * len(band) + 150), margin=dict(l=8, r=8, t=8, b=8),
+                      xaxis=dict(side="bottom", tickangle=-35, showgrid=False),
+                      yaxis=dict(showgrid=False, autorange="reversed"))
     with st.container(border=True):
+        st.markdown("**Days of cover by shop and product** · shops with the most gaps at the top")
         theme.show(fig, width="stretch")
-    st.caption("Each cell is that shop's stock of the product (shelf and on the way) over its last 30 days' daily "
-               "sales. Red is out, amber under a week, green 1 to 4 weeks, blue over 4 weeks. "
-               "A blank cell means the shop neither stocks nor sold it.")
+    st.caption("Each cell is that shop's stock of the product (shelf and on the way) divided by its last 30 days' "
+               "daily sales. A blank cell means the shop neither stocks nor sold it.")
 
 
 def _colour_balance(lv: pd.DataFrame, position: pd.DataFrame, bags) -> None:

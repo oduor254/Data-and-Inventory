@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
+import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
@@ -721,6 +722,112 @@ def _cbd_movement(start: date, end: date) -> None:
                               [["Direction", "Kind", "Location", "Bag", "Product", "Units"]])
 
 
+# --------------------------------------------------------------- Analysis ---
+
+URGENT, PLAN, OK_COVER = 14, 30, "Covered"  # days of cover that trigger a workplan line
+
+
+def _hbar(fig: go.Figure, title: str, n: int, suffix: str = "") -> None:
+    theme.apply_layout(fig, show_legend=False)
+    fig.update_layout(title=title, height=max(360, 26 * n + 110), xaxis=dict(ticksuffix=suffix))
+    theme.show(fig, width="stretch")
+
+
+@st.fragment()
+def render_analysis() -> None:
+    position, demand, _, _, shops = _load()
+    lv = sp.min_max(sp.shop_sku(position, demand, shops), 7, 30)
+    selling = lv["Sold 90d"] >= sp.ACTIVE_MIN_SOLD
+
+    # ---- stock visibility per shop
+    st.subheader("Stock visibility per shop")
+    g = lv.assign(Selling=selling, Stocked=selling & (lv["On Hand"] > 0),
+                  Dormant=lv["In Shop"].where(lv["Sold 90d"] == 0, 0)).groupby("Location")
+    shop = pd.DataFrame({"In Shop": g["In Shop"].sum(), "In Transit": g["In Transit"].sum(),
+                         "Selling Lines": g["Selling"].sum(), "In Stock": g["Stocked"].sum(),
+                         "Out of Stock": g["Status"].apply(lambda s: (s == sp.OUT).sum()),
+                         "Below Min": g["Status"].apply(lambda s: (s == sp.BELOW).sum()),
+                         "Dormant Units": g["Dormant"].sum(), "Daily Sales": g["Daily Rate"].sum()})
+    shop["Availability %"] = (shop["In Stock"] / shop["Selling Lines"] * 100).round(0)
+    shop["Days of Cover"] = (shop["In Shop"] / shop["Daily Sales"]).round(0)
+    avail = shop["In Stock"].sum() / shop["Selling Lines"].sum()
+    _kpis([("Network Availability", f"{avail:.0%}", "selling lines in stock or on the way"),
+           ("Lines Out of Stock", f"{shop['Out of Stock'].sum():,.0f}", "selling, none on hand or coming"),
+           ("Lines Below Min", f"{shop['Below Min'].sum():,.0f}", "under 7 days of cover"),
+           ("Dormant Units", f"{shop['Dormant Units'].sum():,.0f}", "no sale in 90 days at that shop")])
+    a, b = st.columns(2)
+    ranked = shop.sort_values("Availability %")
+    with a.container(border=True):
+        fig = go.Figure(go.Bar(y=ranked.index, x=ranked["Availability %"], orientation="h",
+                               marker=dict(color=[theme.status_color(v, 90, 75, higher_is_worse=False)
+                                                  for v in ranked["Availability %"]], cornerradius=4),
+                               text=ranked["Availability %"].map("{:.0f}%".format), textposition="outside"))
+        _hbar(fig, "Availability — selling lines in stock", len(ranked), "%")
+    with b.container(border=True):
+        cover = shop.sort_values("Days of Cover")
+        fig = go.Figure(go.Bar(y=cover.index, x=cover["Days of Cover"], orientation="h",
+                               marker=dict(color=theme.CATEGORICAL[0], cornerradius=4)))
+        fig.add_vrect(x0=7, x1=30, fillcolor=theme.STATUS["good"], opacity=0.08, line_width=0)
+        _hbar(fig, "Days of cover — shaded band is the 7 to 30 day range", len(cover))
+    with st.container(border=True):
+        grid.filterable_table(shop.reset_index().rename(columns={"Location": "Shop"}), pinned_columns=("Shop",),
+                              height=420)
+
+    # ---- best performers: sales against stock, and what the workshop should plan
+    st.subheader("Best performers — sales against stock")
+    c1, c2 = st.columns([1, 3])
+    by = c1.segmented_control("By", ["Bag", "SKU"], default="Bag", key="an_by") or "Bag"
+    top_n = c2.slider("Top products", 10, 50, 20, 5, key="an_top")
+    pos = position.assign(Bag=position["SKU"].map(sp.family)).pivot_table(
+        index=by, columns="Bucket", values="Qty", aggfunc="sum", fill_value=0).clip(lower=0)
+    best = lv.groupby(by)[["Sold 30d", "Sold 90d"]].sum().nlargest(top_n, "Sold 30d").join(pos).fillna(0)
+    best["Daily Rate"] = (best["Sold 30d"] / 30).round(1)
+    best["Trend %"] = ((best["Sold 30d"] / 30) / (best["Sold 90d"] / 90) * 100 - 100).round(0)
+    best["Shops Out"] = lv[selling & (lv["On Hand"] <= 0)].groupby(by).size().reindex(best.index, fill_value=0)
+    ready = best[["Shop", "Transit", "Warehouse"]].sum(axis=1)
+    best["Days of Cover"] = (ready / best["Daily Rate"]).round(0)
+    best["Workplan"] = np.select([best["Days of Cover"] < URGENT, best["Days of Cover"] < PLAN],
+                                 ["Urgent", "Add to workplan"], OK_COVER)
+    best["Suggested Make"] = (best["Daily Rate"] * PLAN - ready - best["Production"]).clip(lower=0).round(0)
+    risk = {"Urgent": theme.STATUS["critical"], "Add to workplan": theme.STATUS["warning"], OK_COVER: theme.STATUS["good"]}
+    _kpis([("Urgent", f"{(best['Workplan'] == 'Urgent').sum()}", f"under {URGENT} days of cover"),
+           ("Add to Workplan", f"{(best['Workplan'] == 'Add to workplan').sum()}", f"{URGENT} to {PLAN} days"),
+           ("Covered", f"{(best['Workplan'] == OK_COVER).sum()}", f"{PLAN}+ days"),
+           ("Suggested to Make", f"{best['Suggested Make'].sum():,.0f}", f"for {PLAN} days of cover")])
+    a, b = st.columns(2)
+    order = best.sort_values("Sold 30d")
+    with a.container(border=True):
+        fig = go.Figure()
+        fig.add_bar(y=order.index, x=order["Sold 30d"], name="Sold, last 30 days", orientation="h",
+                    marker=dict(color=theme.CATEGORICAL[0]))
+        fig.add_bar(y=order.index, x=ready.reindex(order.index), name="Stock ready (shops + warehouse)",
+                    orientation="h", marker=dict(color=theme.OTHER))
+        theme.apply_layout(fig, show_legend=True)
+        fig.update_layout(title="Sold in 30 days against stock ready", barmode="group",
+                          height=max(360, 34 * len(order) + 110))
+        theme.show(fig, width="stretch")
+    with b.container(border=True):
+        fig = go.Figure(go.Bar(y=order.index, x=order["Days of Cover"].clip(upper=120), orientation="h",
+                               marker=dict(color=order["Workplan"].map(risk), cornerradius=4)))
+        for x in (URGENT, PLAN):
+            fig.add_vline(x=x, line_dash="dot", line_color=theme.OTHER)
+        theme.apply_layout(fig, show_legend=False)
+        fig.update_layout(title=f"Days of cover — lines at {URGENT} and {PLAN} days",
+                          height=max(360, 34 * len(order) + 110))
+        theme.show(fig, width="stretch")
+    st.caption("Days of cover is stock in shops, in transit and in the warehouses divided by the last 30 days' "
+               f"daily sales. Suggested Make tops each product up to {PLAN} days after counting bags already cut.")
+    table = best.rename(columns={"Shop": "In Shops", "Transit": "In Transit", "Warehouse": "In Warehouse",
+                                 "Production": "Cut, in Production"}).reset_index()
+    cols = [by, "Sold 30d", "Daily Rate", "Trend %", "In Shops", "In Transit", "In Warehouse", "Cut, in Production",
+            "Shops Out", "Days of Cover", "Workplan", "Suggested Make"]
+    with st.container(border=True):
+        grid.filterable_table(table[cols], pinned_columns=(by,), height=480)
+    st.download_button("Download workplan list (CSV)",
+                       table.loc[table["Workplan"] != OK_COVER, cols].to_csv(index=False).encode("utf-8"),
+                       file_name="best_sellers_workplan.csv", mime="text/csv", key="an_dl")
+
+
 SECTIONS = {"🏪 Shop Stocks": render_shop_stock, "🔮 Stock Prediction & Movement": render_prediction,
-            "🏬 Warehouse/Store": render_warehouse}
+            "🏬 Warehouse/Store": render_warehouse, "📊 Analysis": render_analysis}
 SECTIONS[_section(list(SECTIONS), "stock_page_section")]()

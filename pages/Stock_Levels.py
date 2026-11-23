@@ -727,6 +727,11 @@ def _cbd_movement(start: date, end: date) -> None:
 
 # --------------------------------------------------------------- Analysis ---
 
+# shortcut: regions are hand-mapped from the shop names; add a new shop here when it opens.
+REGIONS = {"Nairobi": ["Hazina", "Hilton", "Ktda", "Starmall", "Rongai", "Kitengela"],
+           "Mt Kenya": ["Thika", "Nyeri", "Nanyuki", "Meru"], "Rift Valley": ["Nakuru", "Eldoret"],
+           "Western & Nyanza": ["Kisumu", "Kisii", "Kakamega", "Busia"], "Coast": ["Mombasa"],
+           "Online": ["Website"], "Uganda & Tanzania": ["Uganda", "Sinza"]}
 URGENT, PLAN, OK_COVER = 14, 30, "Covered"  # days of cover that trigger a workplan line
 # Heatmap bands: out, under a week, 1-4 weeks, over 4 weeks (bucket, colour, label)
 BANDS = [(0, theme.STATUS["critical"], "Out"), (1, theme.STATUS["warning"], "Under 7 days"),
@@ -751,7 +756,18 @@ def _weekly_moves() -> pd.DataFrame:
 @st.fragment()
 def render_analysis() -> None:
     position, demand, _, cal, shops = _load()
-    lv = sp.min_max(sp.shop_sku(position, demand, shops), 7, 30)
+    f1, f2, _ = st.columns([1, 1, 2])
+    mapped = {s for v in REGIONS.values() for s in v}
+    regions = {**REGIONS, "Other": [s for s in shops if s not in mapped]}
+    region = f1.selectbox("Region", ["All regions"] + [r for r, v in regions.items() if set(v) & set(shops)],
+                          key="an_region")
+    pool = shops if region == "All regions" else [s for s in shops if s in regions[region]]
+    loc = f2.selectbox("Location", ["All locations"] + pool, key=f"an_loc_{region}")
+    chosen = pool if loc == "All locations" else [loc]
+    lv_all = sp.min_max(sp.shop_sku(position, demand, shops), 7, 30)
+    lv = lv_all[lv_all["Location"].isin(chosen)].copy()
+    # shop and transit stock follows the filter; the warehouses and cut bags serve every shop
+    position = position[~position["Bucket"].isin(["Shop", "Transit"]) | position["Location"].isin(chosen)]
     sold = demand.groupby("Product ID")[["Revenue 90d", "Sold 90d"]].sum()
     lv["Price"] = lv["Product ID"].map(sold["Revenue 90d"] / sold["Sold 90d"]).fillna(
         sold["Revenue 90d"].sum() / sold["Sold 90d"].sum())
@@ -798,7 +814,7 @@ def render_analysis() -> None:
     with st.container(border=True):
         grid.filterable_table(shop.round(0).reset_index().rename(columns={"Location": "Shop"}),
                               pinned_columns=("Shop",), height=420)
-    trend = _availability_trend(lv, selling, shops)
+    trend = _availability_trend(lv, selling, chosen)
 
     # ---- best performers: sales against stock, and what the workshop should plan
     st.subheader("Best performers: sales against stock")
@@ -807,7 +823,8 @@ def render_analysis() -> None:
     top_n = c2.slider("Top products", 10, 50, 20, 5, key="an_top")
     lv["Bag"] = lv["SKU"].map(sp.family)
     pos = position.assign(Bag=position["SKU"].map(sp.family)).pivot_table(
-        index=by, columns="Bucket", values="Qty", aggfunc="sum", fill_value=0).clip(lower=0)
+        index=by, columns="Bucket", values="Qty", aggfunc="sum", fill_value=0).clip(lower=0).reindex(
+        columns=["Shop", "Transit", "Warehouse", "Production"], fill_value=0)
     best = lv.groupby(by)[["Sold 30d", "Sold 90d"]].sum().nlargest(top_n, "Sold 30d").join(pos).fillna(0)
     best["Daily Rate"] = (best["Sold 30d"] / 30).round(1)
     best["Trend %"] = ((best["Sold 30d"] / 30) / (best["Sold 90d"] / 90) * 100 - 100).round(0)
@@ -872,13 +889,13 @@ def render_analysis() -> None:
 
     _heatmap(lv, best.index, by)
     _colour_balance(lv, position, best.index if by == "Bag" else best.index.map(sp.family).unique())
-    moves = _transfers(lv)
+    moves = _transfers(lv_all, chosen)
 
     # ---- the headline, written last from the numbers above
     weak = shop[shop["Availability %"] < 60].sort_values("Availability %").index.tolist()
     urgent = best[best["Workplan"] == "Urgent"]
     lines = [f"Availability is **{avail:.0%}**"
-             + (f"; {', '.join(weak[:4])}{' and others' if len(weak) > 4 else ''} are below 60%." if weak else "."),
+             + (f"; {', '.join(weak[:4])}{' and others' if len(weak) > 4 else ''} {'is' if len(weak) == 1 else 'are'} below 60%." if weak else "."),
              f"**{shop['Out of Stock'].sum():,.0f}** selling lines are out of stock, about "
              f"**KSh {risk:,.0f} a day** in missed sales."]
     if len(urgent):
@@ -904,7 +921,8 @@ def _availability_trend(lv: pd.DataFrame, selling: pd.Series, shops: list[str]) 
     net = net.merge(lines[["Location", "Product ID"]], on=["Location", "Product ID"])
     weeks = sorted(pd.to_datetime(net["Week"]).dt.date.unique())
     net["Week"] = pd.to_datetime(net["Week"]).dt.date
-    pick = st.selectbox("Shop", ["All shops"] + shops, key="an_trend_shop", label_visibility="collapsed")
+    pick = shops[0] if len(shops) == 1 else st.selectbox(
+        "Shop", ["All shops"] + shops, key=f"an_trend_{hash(tuple(shops))}", label_visibility="collapsed")
     rows = []
     for w in weeks:
         after = net[net["Week"] > w].groupby(["Location", "Product ID"])["Net"].sum()
@@ -980,9 +998,11 @@ def _colour_balance(lv: pd.DataFrame, position: pd.DataFrame, bags) -> None:
                "the warehouses.")
 
 
-def _transfers(lv: pd.DataFrame) -> pd.DataFrame:
+def _transfers(lv: pd.DataFrame, chosen: list[str]) -> pd.DataFrame:
+    """Matched across every shop, then kept where the filtered shops send or receive."""
     st.subheader("Move before you make: shop-to-shop transfers")
     moves = sp.transfers(lv)
+    moves = moves[moves["From"].isin(chosen) | moves["To"].isin(chosen)]
     if moves.empty:
         st.success("No shop has spare stock of a colour another shop is short of.", icon="✅")
         return moves

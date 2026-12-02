@@ -105,7 +105,8 @@ _kpis([
      "Old open items are the risky ones: the longer they wait, the harder they are to explain."),
 ])
 
-SECTIONS = ["📊 Overview", "🏪 Sales vs Money", "⚠️ Open Items", "📖 How it works"]
+SECTIONS = ["📊 Overview", "🏪 Sales vs Money", "🧾 Shop Day", "⚠️ Open Items", "✋ Manual Matches",
+            "📖 How it works"]
 section = st.segmented_control("Section", SECTIONS, default=SECTIONS[0], key="recon_section",
                                label_visibility="collapsed") or SECTIONS[0]
 
@@ -196,8 +197,64 @@ elif section == SECTIONS[1]:
                               .sort_values(["Date", "Difference"], ascending=[False, True]),
                               pinned_columns=("Date", "Shop"), height=440)
 
-# ------------------------------------------------------- Open Items ---
+# --------------------------------------------------------- Shop Day ---
 elif section == SECTIONS[2]:
+    st.caption("One shop's money and sales side by side, as in Reconciliation OS: what came in, what was "
+               "printed, and what still does not tie.")
+    names = sorted(set(pay["Shop"]))
+    pick = st.selectbox("Shop", names, index=names.index(shop) if shop in names else 0, key="recon_day_shop")
+    k = pick.lower().replace(" ", "")
+    inc = live[key(live["Shop"]) == k]
+    sales = db.run_query(queries.RECON_SALES, {"start_date": start, "end_date": end})
+    sales = sales[key(sales["Shop"]) == k]
+    mpesa = sales[sales["M-Pesa"] > 0]
+    done, unpaid = mpesa[mpesa["Reconciled"]], mpesa[~mpesa["Reconciled"]]
+    got, opn = inc[inc["Status"] == "Matched"], inc[inc["Status"] == "Unmatched"]
+    share = done["M-Pesa"].sum() / mpesa["M-Pesa"].sum() if len(mpesa) else 0
+    _kpis([
+        ("Reconciled", f"{share:.0%}", f"{len(done):,} of {len(mpesa):,} M-Pesa sales",
+         "Share of the shop's M-Pesa sales (by value) that have their money matched."),
+        ("Payments Matched", f"{len(got):,}", ksh(got["Amount"].sum()), "Incoming payments tied to something."),
+        ("Payments Open", f"{len(opn):,}", ksh(opn["Amount"].sum()), "Incoming payments with nothing behind them."),
+        ("Sales Without Money", f"{len(unpaid):,}", ksh(unpaid["M-Pesa"].sum()),
+         "Printed as paid by M-Pesa but no payment matched yet: unpaid, or paid on another till."),
+    ])
+    _kpis([
+        ("Money In", ksh(inc["Amount"].sum()), f"{len(inc):,} payments", "Mobile money received."),
+        ("Sales Printed", ksh(sales["Total"].sum()), f"{len(sales):,} sales", "Every receipt printed."),
+        ("Card (PDQ)", ksh(sales["Card (PDQ)"].sum()), f"{(sales['Card (PDQ)'] > 0).sum():,} card sales",
+         "Paid by card machine; settles through the bank, not M-Pesa."),
+        ("Deliveries", ksh(sales["Delivery"].sum()), f"{(sales['Delivery'] > 0).sum():,} customer-paid",
+         "Delivery fees paid by the customer."),
+    ])
+    t_in, t_sales, t_card, t_del = st.tabs([f"Incoming payments ({len(inc):,})", f"Printed sales ({len(sales):,})",
+                                            "Card (PDQ)", "Deliveries"])
+    with t_in:
+        a, b = st.columns([3, 2])
+        kinds = ["All", "Unmatched", "Sale", "Prepayment", "Repair", "Refund"]
+        kind = a.pills("Show", kinds, default="All", key="recon_day_kind", label_visibility="collapsed") or "All"
+        find = b.text_input("Search", placeholder="Search name, code or receipt", key="recon_day_find",
+                            label_visibility="collapsed")
+        view = inc if kind == "All" else opn if kind == "Unmatched" else inc[inc["Matched To"] == kind]
+        if find:
+            hay = view[["Payer", "Code", "Matched Ref"]].fillna("").astype(str).agg(" ".join, axis=1)
+            view = view[hay.str.contains(find, case=False, regex=False)]
+        grid.filterable_table(view[["Date", "Time", "Amount", "Payer", "Code", "Status", "Matched To", "Matched Ref",
+                                    "How", "Reason"]], pinned_columns=("Time",), height=460)
+    with t_sales:
+        only = st.pills("Show", ["All", "Reconciled", "Not reconciled"], default="All", key="recon_day_sales",
+                        label_visibility="collapsed") or "All"
+        view = sales if only == "All" else sales[sales["Reconciled"] == (only == "Reconciled")]
+        grid.filterable_table(view.drop(columns="Shop"), pinned_columns=("Receipt",), height=460)
+    with t_card:
+        grid.filterable_table(sales[sales["Card (PDQ)"] > 0][["Date", "Time", "Receipt", "Customer", "Total",
+                                                               "Card (PDQ)"]], height=420)
+    with t_del:
+        grid.filterable_table(sales[sales["Delivery"] > 0][["Date", "Time", "Receipt", "Customer", "Total",
+                                                             "Delivery"]], height=420)
+
+# ------------------------------------------------------- Open Items ---
+elif section == SECTIONS[3]:
     if open_all.empty:
         st.success("Nothing is open. Every payment received has been matched.")
         st.stop()
@@ -225,6 +282,50 @@ elif section == SECTIONS[2]:
                                 "Days Open", "Note"]],
                               pinned_columns=("Date", "Shop"), height=480)
     st.download_button("Download open items (CSV)", open_all.to_csv(index=False).encode(), "open_items.csv",
+                       "text/csv")
+
+# -------------------------------------------------- Manual Matches ---
+elif section == SECTIONS[4]:
+    man = db.run_query(queries.RECON_MANUAL, {"start_date": start, "end_date": end})
+    if shop != "All shops":
+        man = man[man["Shop"] == shop]
+    # Odoo keeps only the last person to touch a payment; OdooBot there means the system changed it afterwards.
+    man["Matched By"] = man["Matched By"].replace("OdooBot", "Not recorded (system changed it later)")
+    st.caption("Payments finance matched by hand in Reconciliation OS, by the day they were matched. "
+               "These are the ones Odoo could not tie on its own. Odoo keeps only the last person to change a "
+               "payment, so the date and name are of that last change.")
+    if man.empty:
+        st.info("No manual matches in this period.")
+        st.stop()
+    _kpis([
+        ("Manual Matches", f"{len(man):,}", ksh(man["Amount"].sum()), "Payments matched by a person."),
+        ("Done By", f"{man['Matched By'].nunique():,}", ", ".join(man["Matched By"].value_counts().index[:2]),
+         "People who made the matches."),
+        ("Typical Time to Match", f"{man['Hours to Match'].median():.0f} hours", "from payment to match",
+         "Half the manual matches were done faster than this."),
+        ("Matched to Prepayments", f"{(man['Matched To'] == 'Prepayment').sum():,}",
+         f"{(man['Matched To'] == 'Sale').sum():,} to sales", "What the hand matches were tied to."),
+    ])
+    a, b = st.columns(2)
+    with a.container(border=True):
+        per_day = man.pivot_table(index="Matched On", columns="Matched By", values="Amount", aggfunc="size",
+                                  fill_value=0)
+        fig = go.Figure([go.Bar(x=per_day.index, y=per_day[c], name=c, marker=dict(color=theme.CATEGORICAL[i % 8]))
+                         for i, c in enumerate(per_day.columns)])
+        theme.apply_layout(fig, show_legend=True)
+        fig.update_layout(title="Manual matches each day, by person", barmode="stack", height=340)
+        theme.show(fig, width="stretch")
+    with b.container(border=True):
+        by_shop = man.groupby("Shop")["Amount"].agg(["size", "sum"]).sort_values("size", ascending=False)
+        _bars(by_shop.index, by_shop["size"], "Manual matches by shop", theme.CATEGORICAL[6],
+              [f"{n:,} · {ksh(v)}" for n, v in zip(by_shop["size"], by_shop["sum"])],
+              height=max(300, 30 * len(by_shop) + 100))
+    st.caption("A shop with many manual matches usually has customers paying in odd ways (split payments, "
+               "another person's phone, a bank) or receipts printed late. Training there saves finance time.")
+    with st.container(border=True):
+        st.markdown("**History, latest first**")
+        grid.filterable_table(man, pinned_columns=("Matched On",), height=480)
+    st.download_button("Download manual matches (CSV)", man.to_csv(index=False).encode(), "manual_matches.csv",
                        "text/csv")
 
 # ----------------------------------------------------- How it works ---

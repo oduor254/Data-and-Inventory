@@ -6030,3 +6030,75 @@ WHERE pm.name ILIKE 'Till No%'
   AND pp.payment_date + INTERVAL '3 hours' < CAST(:end_date AS TIMESTAMP) + INTERVAL '1 day'
 GROUP BY 1, 2
 """
+
+# Each printed sale at a shop in the period, its takings split by how it was
+# paid, and how much incoming mobile money was matched to it.
+RECON_SALES = r"""
+WITH paid AS (
+    SELECT pp.pos_order_id,
+           sum(pp.amount) FILTER (WHERE pm.name ILIKE 'Till No%%' OR pm.name ILIKE 'Sasapay%%'
+                                     OR pm.name ILIKE 'KopoKopo%%' OR pm.name ILIKE 'Little%%') AS till,
+           sum(pp.amount) FILTER (WHERE pm.name ILIKE '%%PDQ%%') AS card,
+           sum(pp.amount) FILTER (WHERE pm.name ILIKE 'Delivery%%') AS delivery,
+           sum(pp.amount) AS total
+    FROM pos_payment pp JOIN pos_payment_method pm ON pm.id = pp.payment_method_id
+    GROUP BY 1
+), money AS (
+    SELECT order_id, sum(amount) AS amount FROM (
+        SELECT pos_order_id AS order_id, amount FROM pos_reconcile_payment
+        WHERE state = 'matched' AND pos_order_id IS NOT NULL
+        UNION ALL
+        SELECT r.order_id, 0 FROM pos_recon_pay_extra_order_rel r
+        JOIN pos_reconcile_payment p ON p.id = r.payment_id AND p.state = 'matched'
+    ) m GROUP BY 1
+)
+SELECT
+    (po.date_order + INTERVAL '3 hours')::date AS "Date",
+    to_char(po.date_order + INTERVAL '3 hours', 'HH24:MI') AS "Time",
+    initcap(trim(regexp_replace(pc.name, '\s*(shop|sales)\s*', '', 'gi'))) AS "Shop",
+    po.pos_reference AS "Receipt",
+    rp.name AS "Customer",
+    po.amount_total AS "Total",
+    coalesce(paid.till, 0) AS "M-Pesa",
+    coalesce(paid.card, 0) AS "Card (PDQ)",
+    coalesce(paid.delivery, 0) AS "Delivery",
+    paid.total - coalesce(paid.till, 0) - coalesce(paid.card, 0) - coalesce(paid.delivery, 0) AS "Other",
+    money.order_id IS NOT NULL AS "Reconciled",
+    coalesce(money.amount, 0) AS "Money Matched"
+FROM pos_order po
+JOIN pos_session ps ON ps.id = po.session_id
+JOIN pos_config pc ON pc.id = ps.config_id
+LEFT JOIN paid ON paid.pos_order_id = po.id
+LEFT JOIN money ON money.order_id = po.id
+LEFT JOIN res_partner rp ON rp.id = po.partner_id
+WHERE po.state IN ('paid', 'done', 'invoiced')
+  AND po.date_order + INTERVAL '3 hours' >= CAST(:start_date AS TIMESTAMP)
+  AND po.date_order + INTERVAL '3 hours' < CAST(:end_date AS TIMESTAMP) + INTERVAL '1 day'
+ORDER BY po.date_order DESC
+"""
+
+# Payments finance matched by hand, by when they were matched. write_date is
+# the last change to the payment, which for these is the manual match.
+RECON_MANUAL = r"""
+SELECT
+    (p.write_date + INTERVAL '3 hours')::date AS "Matched On",
+    to_char(p.write_date + INTERVAL '3 hours', 'HH24:MI') AS "Time",
+    coalesce(u.name, '—') AS "Matched By",
+    trim(regexp_replace(pm.name, '^(Sasapay|KopoKopo|Little Pay)\s*', '', 'i')) AS "Shop",
+    (p.transaction_time + INTERVAL '3 hours')::date AS "Paid On",
+    p.amount AS "Amount",
+    p.payer_name AS "Payer",
+    p.transaction_code AS "Code",
+    initcap(coalesce(p.match_kind, 'sale')) AS "Matched To",
+    coalesce(p.pos_order_ref, p.dispatch_ref) AS "Ref",
+    round((extract(epoch FROM p.write_date - p.transaction_time) / 3600.0)::numeric, 1) AS "Hours to Match",
+    p.match_note AS "Note"
+FROM pos_reconcile_payment p
+JOIN pos_payment_method pm ON pm.id = p.payment_method_id
+LEFT JOIN res_users ru ON ru.id = p.write_uid
+LEFT JOIN res_partner u ON u.id = ru.partner_id
+WHERE p.state = 'matched' AND (p.manual_match OR p.match_note ILIKE 'manual%%')
+  AND p.write_date + INTERVAL '3 hours' >= CAST(:start_date AS TIMESTAMP)
+  AND p.write_date + INTERVAL '3 hours' < CAST(:end_date AS TIMESTAMP) + INTERVAL '1 day'
+ORDER BY p.write_date DESC
+"""

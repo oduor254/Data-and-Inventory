@@ -5972,3 +5972,61 @@ JOIN product_category pc ON pc.id = pt.categ_id
 WHERE pc.complete_name ILIKE 'Bags /%' AND pc.complete_name NOT ILIKE '%Clothing%'
 GROUP BY 1, 2, 3
 """
+
+
+# --- Reconciliation OS (denri_pos_reconcile): every mobile-money payment the
+# tills receive (SasaPay, KopoKopo, Little Pay) and what Odoo matched it to.
+RECON_PAYMENTS = r"""
+SELECT
+    p.id AS "Id",
+    (p.transaction_time + INTERVAL '3 hours')::date AS "Date",
+    to_char(p.transaction_time + INTERVAL '3 hours', 'HH24:MI') AS "Time",
+    trim(regexp_replace(pm.name, '^(Sasapay|KopoKopo|Little Pay)\s*', '', 'i')) AS "Shop",
+    initcap(p.provider) AS "Provider",
+    p.amount AS "Amount",
+    initcap(p.state) AS "Status",
+    CASE WHEN p.state <> 'matched' THEN NULL
+         ELSE initcap(coalesce(p.match_kind, 'sale')) END AS "Matched To",
+    CASE WHEN p.state <> 'matched' THEN NULL
+         WHEN p.manual_match OR p.match_note ILIKE 'manual%' THEN 'Manual'
+         WHEN p.match_note ILIKE 'auto: split%' THEN 'Auto, split payment'
+         WHEN p.match_note ILIKE '%approx%' THEN 'Auto, close name'
+         ELSE 'Auto, amount and name' END AS "How",
+    CASE WHEN p.state <> 'unmatched' THEN NULL
+         WHEN p.match_note ILIKE 'No shop resolved%' THEN 'Till not linked to a shop'
+         WHEN p.match_note ILIKE 'No matching sale%' THEN 'No sale for this amount'
+         WHEN p.match_note ILIKE '%confirm which%' THEN 'Several sales fit, needs a person'
+         WHEN p.match_note IS NULL THEN 'Not checked yet'
+         ELSE 'Other' END AS "Reason",
+    p.transaction_code AS "Code",
+    p.payer_name AS "Payer",
+    coalesce(p.pos_order_ref, p.dispatch_ref) AS "Matched Ref",
+    p.match_note AS "Note",
+    round((extract(epoch FROM now() - p.transaction_time) / 86400.0)::numeric, 1) AS "Days Open"
+FROM pos_reconcile_payment p
+JOIN pos_payment_method pm ON pm.id = p.payment_method_id
+WHERE p.transaction_time + INTERVAL '3 hours' >= CAST(:start_date AS TIMESTAMP)
+  AND p.transaction_time + INTERVAL '3 hours' < CAST(:end_date AS TIMESTAMP) + INTERVAL '1 day'
+ORDER BY p.transaction_time DESC
+"""
+
+# Every payment still unmatched, whatever its date: the open-items worklist.
+RECON_OPEN = RECON_PAYMENTS.replace(
+    "WHERE p.transaction_time + INTERVAL '3 hours' >= CAST(:start_date AS TIMESTAMP)\n"
+    "  AND p.transaction_time + INTERVAL '3 hours' < CAST(:end_date AS TIMESTAMP) + INTERVAL '1 day'",
+    "WHERE p.state = 'unmatched'")
+
+# What the tills recorded as paid by mobile money ("Till No. <shop>") per shop and day.
+RECON_TILL_SALES = r"""
+SELECT
+    (pp.payment_date + INTERVAL '3 hours')::date AS "Date",
+    trim(regexp_replace(pm.name, '^Till No\.?\s*', '', 'i')) AS "Shop",
+    sum(pp.amount) AS "Till Sales",
+    count(*) AS "Till Payments"
+FROM pos_payment pp
+JOIN pos_payment_method pm ON pm.id = pp.payment_method_id
+WHERE pm.name ILIKE 'Till No%'
+  AND pp.payment_date + INTERVAL '3 hours' >= CAST(:start_date AS TIMESTAMP)
+  AND pp.payment_date + INTERVAL '3 hours' < CAST(:end_date AS TIMESTAMP) + INTERVAL '1 day'
+GROUP BY 1, 2
+"""

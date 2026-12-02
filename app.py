@@ -23,6 +23,7 @@ nav = st.navigation([
     st.Page("pages/Stock_Levels.py", title="Stock Levels", icon="📦"),
     st.Page("pages/Order_Planner.py", title="Order Planner", icon="🎯"),
     st.Page("pages/Stock_Count.py", title="Stock Count", icon="🧮"),
+    st.Page("pages/Reconciliation.py", title="Reconciliation", icon="💳"),
 ])
 
 with st.sidebar:

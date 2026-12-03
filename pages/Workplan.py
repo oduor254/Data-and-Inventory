@@ -12,7 +12,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from lib import auth, db, filters, grid, queries, theme
+from lib import auth, db, dispatch, filters, grid, queries, taxonomy, theme
 
 st.set_page_config(page_title=auth.page_title("Workplan"), page_icon="🗓️", layout="wide")
 
@@ -46,6 +46,101 @@ def _progress_bars(df: pd.DataFrame, by: str, title: str) -> None:
     fig.update_layout(title=title, barmode="stack", height=max(320, 30 * len(df) + 120))
     theme.show(fig, width="stretch")
 
+
+def render_sales_side() -> None:
+    """The shops' own orders in the dispatch module (Requests): what they ask for, which is the demand the
+    data team turns into the workplan, and how much of it dispatch has filled."""
+    c1, c2, c3 = st.columns([3, 1.4, 1])
+    with c1:
+        start, end = filters.date_range_control("wp_sales", default="Month to Date")
+    with c3:
+        db.refresh_button(key="wp_sales_refresh")
+    shops = db.run_query(queries.DISPATCH_SHOPS)
+    req = db.run_query(queries.SHOP_REQUEST_LINES, {"start_date": start, "end_date": end})
+    names = dispatch.shop_names(shops)
+    shop = c2.selectbox("Shop", ["All shops"] + sorted(set(names.values())), key="wp_sales_shop")
+    req = req.assign(Shop=req["Shop ID"].map(names), Bag=req["SKU"].map(taxonomy.group_of))
+    if shop != "All shops":
+        req = req[req["Shop"] == shop]
+    if req.empty:
+        st.info("No shop requests in this period.")
+        return
+    per_shop, per_bag = dispatch.fulfilment(shops, req.drop(columns=["Shop", "Bag"]))
+    if shop != "All shops":
+        per_shop, per_bag = per_shop[per_shop["Shop"] == shop], per_bag[per_bag["Shop"] == shop]
+    open_ = req[req["State"].isin(dispatch.OPEN_STATES)].copy()
+    open_["Owed"] = (open_["Requested"] - open_["Dispatched"]).clip(lower=0)
+    open_["Days Waiting"] = (pd.Timestamp(date.today()) - pd.to_datetime(open_["Ordered On"])).dt.days
+    t = per_shop.sum(numeric_only=True)
+    _kpis([
+        ("Bags Requested", f"{req['Requested'].sum():,.0f}", f"{req['Order'].nunique():,} requests"),
+        ("Fill Rate", f"{t['Dispatched'] / t['Requested']:.0%}" if t["Requested"] else "—",
+         f"{t['Dispatched']:,.0f} of {t['Requested']:,.0f} dispatched"),
+        ("Still Owed to Shops", f"{open_['Owed'].sum():,.0f}", f"{open_['Order'].nunique():,} requests waiting"),
+        ("Closed Unfilled", f"{t['Closed Unfilled']:,.0f}", f"{t['Cancelled Bags']:,.0f} cancelled"),
+    ])
+    closed = req[~req["State"].isin(dispatch.OPEN_STATES) & (req["State"] != dispatch.CANCELLED)]
+    per_order = closed.groupby("Order")[["Requested", "Dispatched"]].sum()
+    top_bag = req.groupby("Bag")["Requested"].sum().sort_values(ascending=False)
+    _kpis([
+        ("Received by Shops", f"{t['Received'] / t['Requested']:.0%}" if t["Requested"] else "—",
+         f"{t['Received']:,.0f} bags taken in"),
+        ("Requests Filled in Full", f"{(per_order['Dispatched'] >= per_order['Requested']).mean():.0%}"
+         if len(per_order) else "—", f"of {len(per_order):,} dispatched requests"),
+        ("Shops Requesting", f"{req['Shop'].nunique():,}",
+         f"{req['Requested'].sum() / req['Order'].nunique():,.0f} bags per request"),
+        ("Oldest Request Waiting", f"{open_['Days Waiting'].max():,.0f} days" if len(open_) else "—",
+         f"average {open_['Days Waiting'].mean():,.1f} days" if len(open_) else "nothing waiting"),
+        ("Most Requested Bag", str(top_bag.index[0]), f"{top_bag.iloc[0]:,.0f} bags"),
+    ])
+    st.caption("The shops' own stock orders from the dispatch module (Requests), by the day they were "
+               "ordered. What is still owed is the demand that goes to the production workplan. "
+               "**Fill rate** = bags dispatched ÷ bags requested, on requests already dispatched or closed.")
+
+    a, b = st.columns(2)
+    with a.container(border=True):
+        daily = req.groupby("Ordered On")[["Requested", "Dispatched"]].sum()
+        fig = go.Figure()
+        fig.add_bar(x=daily.index, y=daily["Requested"], name="Requested", marker=dict(color=LEFT))
+        fig.add_bar(x=daily.index, y=daily["Dispatched"], name="Dispatched", marker=dict(color=DONE))
+        theme.apply_layout(fig, show_legend=True)
+        fig.update_layout(title="Bags requested and dispatched, by order date", barmode="group", height=360)
+        theme.show(fig, width="stretch")
+    with b.container(border=True):
+        owed = open_.groupby("Bag")["Owed"].sum().nlargest(15).iloc[::-1]
+        fig = go.Figure(go.Bar(y=owed.index, x=owed.values, orientation="h", text=owed.map("{:,.0f}".format),
+                               textposition="outside", cliponaxis=False, marker=dict(color=LEFT, cornerradius=4)))
+        theme.apply_layout(fig, show_legend=False)
+        fig.update_layout(title="Bags most owed to shops · for the workplan", height=360)
+        theme.show(fig, width="stretch")
+
+    st.subheader("By shop")
+    with st.container(border=True):
+        s = per_shop.sort_values("Fill Rate %")
+        fig = go.Figure()
+        for col, colour in (("Requested", theme.OTHER), ("Dispatched", LEFT), ("Received", DONE)):
+            fig.add_bar(y=s["Shop"], x=s[col], orientation="h", name=col, marker=dict(color=colour))
+        theme.apply_layout(fig, show_legend=True)
+        fig.update_layout(title="Requested, dispatched and received · lowest fill rate at the top", barmode="group",
+                          hovermode="closest", height=max(380, 34 * len(s) + 110))
+        theme.show(fig, width="stretch")
+        grid.filterable_table(per_shop, pinned_columns=("Shop",), height=380)
+
+    st.subheader("Still owed, request by request")
+    with st.container(border=True):
+        st.caption("Requests submitted or approved but not dispatched yet, longest waiting first.")
+        grid.filterable_table(open_.sort_values("Days Waiting", ascending=False)
+                              [["Order", "Shop", "Ordered On", "Days Waiting", "Requested By", "Bag", "SKU",
+                                "Requested", "Dispatched", "Owed"]], pinned_columns=("Order", "Shop"), height=420)
+    with st.expander("By shop and bag"):
+        grid.filterable_table(per_bag, pinned_columns=("Shop", "Bag"), height=420)
+
+
+SIDES = ["🏭 Production Side", "🛍️ Sales Side"]
+side = st.segmented_control("Side", SIDES, default=SIDES[0], key="wp_side", label_visibility="collapsed") or SIDES[0]
+if side == SIDES[1]:
+    render_sales_side()
+    st.stop()
 
 # ------------------------------------------------------------ scope ---
 plans = db.run_query(queries.WORKPLAN_PLANS)
